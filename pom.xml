@@ -40,7 +40,7 @@
 
         <!-- Other versions -->
         <hikari.version>6.3.0</hikari.version>
-        <postgresql.version>42.7.5</postgresql.version>
+        <postgresql.version>42.7.12</postgresql.version>
         <dotenv.version>6.5.1</dotenv.version>
         <jjwt.version>0.12.6</jjwt.version>
         <rome.version>2.1.0</rome.version>
