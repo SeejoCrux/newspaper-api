@@ -20,14 +20,18 @@ data class SubmitScoopRequest(
 
 @Serializable
 data class ReviewDecisionRequest(
-    val notes: String? = null
+    val notes: String? = null,
+    /** Required when approving a scoop: at least 1 tag is required. */
+    val tags: List<String> = emptyList()
 )
 
 @Serializable
 data class OverrideScoopRequest(
     /** Target status — must be APPROVED or REJECTED */
     val status: String,
-    val notes: String? = null
+    val notes: String? = null,
+    /** Optional tags to apply when overriding status. */
+    val tags: List<String>? = null
 )
 
 // ─── Responses ───────────────────────────────────────────────────────────────
@@ -53,7 +57,8 @@ data class ScoopResponse(
     val createdAt: String,
     val updatedAt: String,
     val likeCount: Long = 0,
-    val hasLiked: Boolean = false
+    val hasLiked: Boolean = false,
+    val tags: List<String> = emptyList()
 )
 
 @Serializable

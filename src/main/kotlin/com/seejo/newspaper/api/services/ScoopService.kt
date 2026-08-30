@@ -4,14 +4,18 @@ import com.seejo.newspaper.api.db.DatabaseFactory.dbQuery
 import com.seejo.newspaper.api.db.tables.*
 import com.seejo.newspaper.api.domain.models.*
 import com.seejo.newspaper.api.util.FileStorage
+import com.seejo.newspaper.api.util.TagNormalizer
 import com.seejo.newspaper.api.util.UrlNormalizer
 import org.jetbrains.exposed.sql.*
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.inList
 import java.io.ByteArrayInputStream
 import java.time.OffsetDateTime
 import java.util.UUID
 
-class ScoopService {
+class ScoopService(
+    private val tagService: TagService = TagService()
+) {
 
     // ─── Submit ───────────────────────────────────────────────────────────────
 
@@ -175,7 +179,8 @@ class ScoopService {
         val hasLiked = if (uid != null) {
             ScoopLikes.selectAll().where { (ScoopLikes.scoopId eq sid) and (ScoopLikes.userId eq uid) }.count() > 0
         } else false
-        row.toScoopResponse(likeCount = likeCount, hasLiked = hasLiked)
+        val tags = tagService.getTagsForScoops(listOf(sid))[sid] ?: emptyList()
+        row.toScoopResponse(likeCount = likeCount, hasLiked = hasLiked, tags = tags)
     }
 
     /**
@@ -198,17 +203,28 @@ class ScoopService {
 
     /**
      * READER feed: APPROVED scoops only, newest first.
-     * Postgres will use the partial index idx_scoops_approved_created_desc from V10.
+     * Optionally filters by content [type] and/or one or more [tags] (OR logic).
+     * Uses the partial index idx_scoops_approved_created_desc from V10.
      */
     suspend fun listApprovedFeed(
         type: String? = null,
+        tags: List<String>? = null,
         page: Int = 0,
         pageSize: Int = 20,
         currentUserId: String? = null
     ): ScoopListResponse = dbQuery {
+        val normalizedTags = tags?.let { TagNormalizer.normalizeAll(it) }?.filter { it.isNotBlank() }
+
         val query = Scoops.selectAll().where { Scoops.status eq ScoopStatus.APPROVED.name }.apply {
             type?.let { andWhere { Scoops.type eq it.uppercase() } }
+            if (!normalizedTags.isNullOrEmpty()) {
+                val taggedScoopIds = (ScoopTags innerJoin Tags)
+                    .select(ScoopTags.scoopId)
+                    .where { Tags.name inList normalizedTags }
+                andWhere { Scoops.id inSubQuery taggedScoopIds }
+            }
         }.orderBy(Scoops.createdAt, SortOrder.DESC)
+
         val total = query.count().toInt()
         val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).toList()
         val uid   = currentUserId?.let { UUID.fromString(it) }
@@ -231,8 +247,26 @@ class ScoopService {
         ModResult.Ok
     }
 
-    suspend fun approveScoop(scoopId: String, reviewerId: String, notes: String?): ModResult = dbQuery {
-        updateReviewStatus(scoopId, reviewerId, ScoopStatus.APPROVED, notes)
+    /**
+     * Approves an IN_REVIEW scoop. Reviewer MUST provide one or more tags.
+     */
+    suspend fun approveScoop(
+        scoopId: String,
+        reviewerId: String,
+        notes: String?,
+        tags: List<String>
+    ): ModResult = dbQuery {
+        val normalizedTags = TagNormalizer.normalizeAll(tags)
+        if (normalizedTags.isEmpty()) {
+            return@dbQuery ModResult.WrongState("At least one tag is required when approving a scoop")
+        }
+
+        val result = updateReviewStatus(scoopId, reviewerId, ScoopStatus.APPROVED, notes)
+        if (result is ModResult.Ok) {
+            val sid = UUID.fromString(scoopId)
+            tagService.setScoopTags(sid, normalizedTags)
+        }
+        result
     }
 
     suspend fun rejectScoop(scoopId: String, reviewerId: String, notes: String?): ModResult = dbQuery {
@@ -260,20 +294,27 @@ class ScoopService {
     /**
      * ADMIN+REVIEWER override: directly sets the status of any already-decided scoop
      * (APPROVED or REJECTED) without going through the claim flow.
-     * Also works on PENDING/IN_REVIEW if needed (e.g. emergency rejection).
+     * If overridden to APPROVED and tags are provided, updates scoop tags.
      */
     suspend fun overrideScoop(
         scoopId: String,
         adminReviewerId: String,
         newStatus: ScoopStatus,
-        notes: String?
+        notes: String?,
+        tags: List<String>? = null
     ): ModResult = dbQuery {
         val sid = UUID.fromString(scoopId)
         val row = Scoops.selectAll().where { Scoops.id eq sid }.firstOrNull()
             ?: return@dbQuery ModResult.NotFound
-        // Prevent no-op overrides (same status)
+
         if (row[Scoops.status] == newStatus.name)
             return@dbQuery ModResult.WrongState("Scoop is already ${newStatus.name}")
+
+        val normalizedTags = tags?.let { TagNormalizer.normalizeAll(it) }
+        if (newStatus == ScoopStatus.APPROVED && normalizedTags != null && normalizedTags.isEmpty()) {
+            return@dbQuery ModResult.WrongState("Tags list cannot be empty when approving a scoop")
+        }
+
         val now = OffsetDateTime.now()
         Scoops.update({ Scoops.id eq sid }) {
             it[status]            = newStatus.name
@@ -282,15 +323,63 @@ class ScoopService {
             it[reviewedAt]        = now
             it[updatedAt]         = now
         }
+
+        if (normalizedTags != null && normalizedTags.isNotEmpty()) {
+            tagService.setScoopTags(sid, normalizedTags)
+        }
+
         ModResult.Ok
+    }
+
+    // ─── Tag management (ADMIN only on existing scoops) ───────────────────────
+
+    suspend fun updateScoopTags(scoopId: String, tags: List<String>): ModResult = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val exists = Scoops.selectAll().where { Scoops.id eq sid }.count() > 0
+        if (!exists) return@dbQuery ModResult.NotFound
+
+        val normalizedTags = TagNormalizer.normalizeAll(tags)
+        if (normalizedTags.isEmpty()) {
+            return@dbQuery ModResult.WrongState("A scoop must have at least one tag")
+        }
+
+        tagService.setScoopTags(sid, normalizedTags)
+        ModResult.Ok
+    }
+
+    suspend fun addScoopTags(scoopId: String, tags: List<String>): ModResult = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val exists = Scoops.selectAll().where { Scoops.id eq sid }.count() > 0
+        if (!exists) return@dbQuery ModResult.NotFound
+
+        val normalizedTags = TagNormalizer.normalizeAll(tags)
+        if (normalizedTags.isEmpty()) {
+            return@dbQuery ModResult.WrongState("No valid tags provided to add")
+        }
+
+        tagService.addScoopTags(sid, normalizedTags)
+        ModResult.Ok
+    }
+
+    suspend fun removeScoopTag(scoopId: String, tagName: String): ModResult = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val exists = Scoops.selectAll().where { Scoops.id eq sid }.count() > 0
+        if (!exists) return@dbQuery ModResult.NotFound
+
+        val normalized = TagNormalizer.normalize(tagName)
+        if (normalized.isBlank()) return@dbQuery ModResult.NotFound
+
+        val currentTags = tagService.getTagsForScoops(listOf(sid))[sid] ?: emptyList()
+        if (currentTags.size <= 1) {
+            return@dbQuery ModResult.WrongState("Cannot remove the only remaining tag from a scoop. A scoop must have at least one tag.")
+        }
+
+        val deleted = tagService.removeScoopTag(sid, normalized)
+        if (deleted) ModResult.Ok else ModResult.NotFound
     }
 
     // ─── Likes ────────────────────────────────────────────────────────────────
 
-    /**
-     * Idempotently likes an APPROVED scoop for the given user.
-     * Returns NotFound if scoop does not exist or is not APPROVED.
-     */
     suspend fun likeScoop(scoopId: String, userId: String): LikeResult = dbQuery {
         val sid = UUID.fromString(scoopId)
         val uid = UUID.fromString(userId)
@@ -311,10 +400,6 @@ class ScoopService {
         LikeResult.Success(liked = true, likeCount = totalLikes)
     }
 
-    /**
-     * Idempotently removes a like from an APPROVED scoop for the given user.
-     * Returns NotFound if scoop does not exist or is not APPROVED.
-     */
     suspend fun unlikeScoop(scoopId: String, userId: String): LikeResult = dbQuery {
         val sid = UUID.fromString(scoopId)
         val uid = UUID.fromString(userId)
@@ -372,18 +457,22 @@ class ScoopService {
                 .toSet()
         } else emptySet()
 
+        val tagsMap: Map<UUID, List<String>> = tagService.getTagsForScoops(scoopIds)
+
         return rows.map { row ->
             val sid = row[Scoops.id]
             row.toScoopResponse(
                 likeCount = likeCounts[sid] ?: 0L,
-                hasLiked = userLikedScoops.contains(sid)
+                hasLiked = userLikedScoops.contains(sid),
+                tags = tagsMap[sid] ?: emptyList()
             )
         }
     }
 
     private fun ResultRow.toScoopResponse(
         likeCount: Long = 0,
-        hasLiked: Boolean = false
+        hasLiked: Boolean = false,
+        tags: List<String> = emptyList()
     ): ScoopResponse {
         val sid = this[Scoops.id]
         val webLink = if (this[Scoops.type] == ScoopType.WEB_LINK.name) {
@@ -411,7 +500,8 @@ class ScoopService {
             createdAt     = this[Scoops.createdAt].toString(),
             updatedAt     = this[Scoops.updatedAt].toString(),
             likeCount     = likeCount,
-            hasLiked      = hasLiked
+            hasLiked      = hasLiked,
+            tags          = tags
         )
     }
 

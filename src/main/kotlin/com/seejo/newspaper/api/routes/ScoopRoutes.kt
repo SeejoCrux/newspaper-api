@@ -1,10 +1,6 @@
 package com.seejo.newspaper.api.routes
 
-import com.seejo.newspaper.api.domain.models.OverrideScoopRequest
-import com.seejo.newspaper.api.domain.models.ReviewDecisionRequest
-import com.seejo.newspaper.api.domain.models.RoleName
-import com.seejo.newspaper.api.domain.models.ScoopStatus
-import com.seejo.newspaper.api.domain.models.SubmitScoopRequest
+import com.seejo.newspaper.api.domain.models.*
 import com.seejo.newspaper.api.services.ScoopService
 import com.seejo.newspaper.api.services.ScoopService.ModResult
 import com.seejo.newspaper.api.services.ScoopService.ScoopResult
@@ -42,7 +38,7 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
 
             /**
              * POST /scoops/image  (multipart/form-data)
-             * Form fields: description (text), file (binary image part)
+             * Form fields: description (text), credit (optional text), file (binary image part)
              */
             post("/image") {
                 val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
@@ -105,7 +101,7 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
                 post("/like") {
                     val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@post
                     when (val r = scoopService.likeScoop(call.parameters["id"]!!, principal.userId)) {
-                        is ScoopService.LikeResult.Success  -> call.respond(HttpStatusCode.OK, com.seejo.newspaper.api.domain.models.LikeResponse(liked = r.liked, likeCount = r.likeCount))
+                        is ScoopService.LikeResult.Success  -> call.respond(HttpStatusCode.OK, LikeResponse(liked = r.liked, likeCount = r.likeCount))
                         is ScoopService.LikeResult.NotFound -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found or not approved"))
                     }
                 }
@@ -117,7 +113,7 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
                 delete("/like") {
                     val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@delete
                     when (val r = scoopService.unlikeScoop(call.parameters["id"]!!, principal.userId)) {
-                        is ScoopService.LikeResult.Success  -> call.respond(HttpStatusCode.OK, com.seejo.newspaper.api.domain.models.LikeResponse(liked = r.liked, likeCount = r.likeCount))
+                        is ScoopService.LikeResult.Success  -> call.respond(HttpStatusCode.OK, LikeResponse(liked = r.liked, likeCount = r.likeCount))
                         is ScoopService.LikeResult.NotFound -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found or not approved"))
                     }
                 }
@@ -133,14 +129,17 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
                     }
                 }
 
-                /** POST /scoops/{id}/approve — IN_REVIEW → APPROVED (Reviewer+) */
+                /**
+                 * POST /scoops/{id}/approve — IN_REVIEW → APPROVED (Reviewer+)
+                 * Body: { "notes": "...", "tags": ["tech_news", "ai"] }
+                 */
                 post("/approve") {
                     val principal = requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
                     val body = runCatching { call.receive<ReviewDecisionRequest>() }.getOrDefault(ReviewDecisionRequest())
-                    when (val r = scoopService.approveScoop(call.parameters["id"]!!, principal.userId, body.notes)) {
+                    when (val r = scoopService.approveScoop(call.parameters["id"]!!, principal.userId, body.notes, body.tags)) {
                         is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "APPROVED"))
                         is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
-                        is ModResult.WrongState -> call.respond(HttpStatusCode.Conflict, mapOf("error" to r.message))
+                        is ModResult.WrongState -> call.respond(HttpStatusCode.BadRequest, mapOf("error" to r.message))
                         is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
                     }
                 }
@@ -168,7 +167,7 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
                  * POST /scoops/{id}/override
                  * Directly overrides the status of any scoop (including already-decided ones).
                  * Requires the caller to hold BOTH REVIEWER and ADMIN roles.
-                 * Body: { "status": "APPROVED" | "REJECTED", "notes": "..." }
+                 * Body: { "status": "APPROVED" | "REJECTED", "notes": "...", "tags": ["..."] }
                  */
                 post("/override") {
                     val principal = requireAllRoles(RoleName.REVIEWER, RoleName.ADMIN) ?: return@post
@@ -179,11 +178,50 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
                             mapOf("error" to "Invalid status '${body.status}'. Must be APPROVED or REJECTED.")
                         )
                     }
-                    when (val r = scoopService.overrideScoop(call.parameters["id"]!!, principal.userId, newStatus, body.notes)) {
+                    when (val r = scoopService.overrideScoop(call.parameters["id"]!!, principal.userId, newStatus, body.notes, body.tags)) {
                         is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf<String, String>("status" to newStatus.name))
                         is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf<String, String>("error" to "Scoop not found"))
-                        is ModResult.WrongState -> call.respond(HttpStatusCode.Conflict, mapOf<String, String>("error" to r.message))
+                        is ModResult.WrongState -> call.respond(HttpStatusCode.BadRequest, mapOf<String, String>("error" to r.message))
                         is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf<String, String>("error" to r.message))
+                    }
+                }
+
+                route("/tags") {
+
+                    /** PUT /scoops/{id}/tags — replace full tag set (ADMIN+) */
+                    put {
+                        requireRole(RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@put
+                        val body = call.receive<UpdateTagsRequest>()
+                        when (val r = scoopService.updateScoopTags(call.parameters["id"]!!, body.tags)) {
+                            is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "TAGS_UPDATED"))
+                            is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
+                            is ModResult.WrongState -> call.respond(HttpStatusCode.BadRequest, mapOf("error" to r.message))
+                            is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
+                        }
+                    }
+
+                    /** POST /scoops/{id}/tags — append tags (ADMIN+) */
+                    post {
+                        requireRole(RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@post
+                        val body = call.receive<UpdateTagsRequest>()
+                        when (val r = scoopService.addScoopTags(call.parameters["id"]!!, body.tags)) {
+                            is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "TAGS_ADDED"))
+                            is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
+                            is ModResult.WrongState -> call.respond(HttpStatusCode.BadRequest, mapOf("error" to r.message))
+                            is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
+                        }
+                    }
+
+                    /** DELETE /scoops/{id}/tags/{tag} — remove a tag (ADMIN+) */
+                    delete("/{tag}") {
+                        requireRole(RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@delete
+                        val tag = call.parameters["tag"]!!
+                        when (val r = scoopService.removeScoopTag(call.parameters["id"]!!, tag)) {
+                            is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "TAG_REMOVED"))
+                            is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Tag or scoop not found"))
+                            is ModResult.WrongState -> call.respond(HttpStatusCode.BadRequest, mapOf("error" to r.message))
+                            is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
+                        }
                     }
                 }
             }

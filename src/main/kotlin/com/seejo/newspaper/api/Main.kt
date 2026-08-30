@@ -10,6 +10,7 @@ import com.seejo.newspaper.api.routes.feedRoutes
 import com.seejo.newspaper.api.routes.queueRoutes
 import com.seejo.newspaper.api.routes.readerFeedRoutes
 import com.seejo.newspaper.api.routes.scoopRoutes
+import com.seejo.newspaper.api.routes.tagRoutes
 import com.seejo.newspaper.api.routes.userRoutes
 import com.seejo.newspaper.api.services.*
 import com.seejo.newspaper.api.util.FileStorage
@@ -44,7 +45,8 @@ fun main() {
     val authService    = AuthService(httpClient)
     val userService    = UserService()
     val feedService    = FeedService()
-    val scoopService   = ScoopService()
+    val tagService     = TagService()
+    val scoopService   = ScoopService(tagService)
     val pollingService = FeedPollingService(feedService, scoopService)
 
     val supervisorJob  = SupervisorJob()
@@ -59,6 +61,7 @@ fun main() {
             authRoutes(authService)
             userRoutes(userService)
             feedRoutes(feedService)
+            tagRoutes(tagService)
             scoopRoutes(scoopService)
             queueRoutes(scoopService)
             readerFeedRoutes(scoopService)
