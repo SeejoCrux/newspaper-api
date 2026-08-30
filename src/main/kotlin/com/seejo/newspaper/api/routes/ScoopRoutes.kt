@@ -80,22 +80,46 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
              * GET /scoops?status=PENDING&type=WEB_LINK&page=0&pageSize=20  (Reviewer+)
              */
             get {
-                requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@get
+                val principal = requireRole(RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
                 val status   = call.request.queryParameters["status"]
                 val type     = call.request.queryParameters["type"]
                 val page     = call.request.queryParameters["page"]?.toIntOrNull() ?: 0
                 val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
-                call.respond(HttpStatusCode.OK, scoopService.listScoops(status, type, page, pageSize))
+                call.respond(HttpStatusCode.OK, scoopService.listScoops(status, type, page, pageSize, principal.userId))
             }
 
             route("/{id}") {
 
                 /** GET /scoops/{id} (Reviewer+) */
                 get {
-                    requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@get
-                    val scoop = scoopService.getScoopById(call.parameters["id"]!!)
+                    val principal = requireRole(RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
+                    val scoop = scoopService.getScoopById(call.parameters["id"]!!, principal.userId)
                         ?: return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
                     call.respond(HttpStatusCode.OK, scoop)
+                }
+
+                /**
+                 * POST /scoops/{id}/like
+                 * Idempotently likes an APPROVED scoop (Reader+).
+                 */
+                post("/like") {
+                    val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@post
+                    when (val r = scoopService.likeScoop(call.parameters["id"]!!, principal.userId)) {
+                        is ScoopService.LikeResult.Success  -> call.respond(HttpStatusCode.OK, com.seejo.newspaper.api.domain.models.LikeResponse(liked = r.liked, likeCount = r.likeCount))
+                        is ScoopService.LikeResult.NotFound -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found or not approved"))
+                    }
+                }
+
+                /**
+                 * DELETE /scoops/{id}/like
+                 * Idempotently removes a like from an APPROVED scoop (Reader+).
+                 */
+                delete("/like") {
+                    val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@delete
+                    when (val r = scoopService.unlikeScoop(call.parameters["id"]!!, principal.userId)) {
+                        is ScoopService.LikeResult.Success  -> call.respond(HttpStatusCode.OK, com.seejo.newspaper.api.domain.models.LikeResponse(liked = r.liked, likeCount = r.likeCount))
+                        is ScoopService.LikeResult.NotFound -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found or not approved"))
+                    }
                 }
 
                 /** POST /scoops/{id}/claim — PENDING → IN_REVIEW (Reviewer+) */

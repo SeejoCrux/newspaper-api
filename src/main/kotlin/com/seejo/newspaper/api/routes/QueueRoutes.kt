@@ -21,10 +21,10 @@ import io.ktor.server.routing.*
 fun Route.queueRoutes(scoopService: ScoopService) {
     authenticate("jwt-auth") {
         get("/queue") {
-            requireRole(RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
+            val principal = requireRole(RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
             val page     = call.request.queryParameters["page"]?.toIntOrNull() ?: 0
             val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
-            call.respond(HttpStatusCode.OK, scoopService.listPendingQueue(page, pageSize))
+            call.respond(HttpStatusCode.OK, scoopService.listPendingQueue(page, pageSize, principal.userId))
         }
     }
 }

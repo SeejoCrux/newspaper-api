@@ -23,11 +23,11 @@ import io.ktor.server.routing.*
 fun Route.readerFeedRoutes(scoopService: ScoopService) {
     authenticate("jwt-auth") {
         get("/feed") {
-            requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
+            val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
             val type     = call.request.queryParameters["type"]
             val page     = call.request.queryParameters["page"]?.toIntOrNull() ?: 0
             val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
-            call.respond(HttpStatusCode.OK, scoopService.listApprovedFeed(type, page, pageSize))
+            call.respond(HttpStatusCode.OK, scoopService.listApprovedFeed(type, page, pageSize, principal.userId))
         }
     }
 }

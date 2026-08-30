@@ -149,43 +149,71 @@ class ScoopService {
 
     // ─── Listing ──────────────────────────────────────────────────────────────
 
-    suspend fun listScoops(status: String? = null, type: String? = null, page: Int = 0, pageSize: Int = 20): ScoopListResponse = dbQuery {
+    suspend fun listScoops(
+        status: String? = null,
+        type: String? = null,
+        page: Int = 0,
+        pageSize: Int = 20,
+        currentUserId: String? = null
+    ): ScoopListResponse = dbQuery {
         val query = Scoops.selectAll().apply {
             status?.let { andWhere { Scoops.status eq it.uppercase() } }
             type?.let { andWhere { Scoops.type eq it.uppercase() } }
         }
         val total = query.count().toInt()
-        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).map { it.toScoopResponse() }
-        ScoopListResponse(scoops = rows, total = total)
+        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).toList()
+        val uid   = currentUserId?.let { UUID.fromString(it) }
+        val responseList = mapScoopRows(rows, uid)
+        ScoopListResponse(scoops = responseList, total = total)
     }
 
-    suspend fun getScoopById(scoopId: String): ScoopResponse? = dbQuery {
-        Scoops.selectAll().where { Scoops.id eq UUID.fromString(scoopId) }.firstOrNull()?.toScoopResponse()
+    suspend fun getScoopById(scoopId: String, currentUserId: String? = null): ScoopResponse? = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val row = Scoops.selectAll().where { Scoops.id eq sid }.firstOrNull() ?: return@dbQuery null
+        val uid = currentUserId?.let { UUID.fromString(it) }
+        val likeCount = ScoopLikes.selectAll().where { ScoopLikes.scoopId eq sid }.count()
+        val hasLiked = if (uid != null) {
+            ScoopLikes.selectAll().where { (ScoopLikes.scoopId eq sid) and (ScoopLikes.userId eq uid) }.count() > 0
+        } else false
+        row.toScoopResponse(likeCount = likeCount, hasLiked = hasLiked)
     }
 
     /**
      * REVIEWER queue: all PENDING scoops, oldest first (fair FIFO processing order).
      * Excludes IN_REVIEW scoops claimed by others so reviewers don't pile on the same item.
      */
-    suspend fun listPendingQueue(page: Int = 0, pageSize: Int = 20): ScoopListResponse = dbQuery {
+    suspend fun listPendingQueue(
+        page: Int = 0,
+        pageSize: Int = 20,
+        currentUserId: String? = null
+    ): ScoopListResponse = dbQuery {
         val query = Scoops.selectAll().where { Scoops.status eq ScoopStatus.PENDING.name }
             .orderBy(Scoops.createdAt, SortOrder.ASC)
         val total = query.count().toInt()
-        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).map { it.toScoopResponse() }
-        ScoopListResponse(scoops = rows, total = total)
+        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).toList()
+        val uid   = currentUserId?.let { UUID.fromString(it) }
+        val responseList = mapScoopRows(rows, uid)
+        ScoopListResponse(scoops = responseList, total = total)
     }
 
     /**
      * READER feed: APPROVED scoops only, newest first.
      * Postgres will use the partial index idx_scoops_approved_created_desc from V10.
      */
-    suspend fun listApprovedFeed(type: String? = null, page: Int = 0, pageSize: Int = 20): ScoopListResponse = dbQuery {
+    suspend fun listApprovedFeed(
+        type: String? = null,
+        page: Int = 0,
+        pageSize: Int = 20,
+        currentUserId: String? = null
+    ): ScoopListResponse = dbQuery {
         val query = Scoops.selectAll().where { Scoops.status eq ScoopStatus.APPROVED.name }.apply {
             type?.let { andWhere { Scoops.type eq it.uppercase() } }
         }.orderBy(Scoops.createdAt, SortOrder.DESC)
         val total = query.count().toInt()
-        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).map { it.toScoopResponse() }
-        ScoopListResponse(scoops = rows, total = total)
+        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).toList()
+        val uid   = currentUserId?.let { UUID.fromString(it) }
+        val responseList = mapScoopRows(rows, uid)
+        ScoopListResponse(scoops = responseList, total = total)
     }
 
     // ─── Moderation ───────────────────────────────────────────────────────────
@@ -257,6 +285,54 @@ class ScoopService {
         ModResult.Ok
     }
 
+    // ─── Likes ────────────────────────────────────────────────────────────────
+
+    /**
+     * Idempotently likes an APPROVED scoop for the given user.
+     * Returns NotFound if scoop does not exist or is not APPROVED.
+     */
+    suspend fun likeScoop(scoopId: String, userId: String): LikeResult = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val uid = UUID.fromString(userId)
+        val scoop = Scoops.selectAll().where { Scoops.id eq sid }.firstOrNull()
+            ?: return@dbQuery LikeResult.NotFound
+
+        if (scoop[Scoops.status] != ScoopStatus.APPROVED.name) {
+            return@dbQuery LikeResult.NotFound
+        }
+
+        ScoopLikes.insertIgnore {
+            it[ScoopLikes.scoopId]   = sid
+            it[ScoopLikes.userId]    = uid
+            it[ScoopLikes.createdAt] = OffsetDateTime.now()
+        }
+
+        val totalLikes = ScoopLikes.selectAll().where { ScoopLikes.scoopId eq sid }.count()
+        LikeResult.Success(liked = true, likeCount = totalLikes)
+    }
+
+    /**
+     * Idempotently removes a like from an APPROVED scoop for the given user.
+     * Returns NotFound if scoop does not exist or is not APPROVED.
+     */
+    suspend fun unlikeScoop(scoopId: String, userId: String): LikeResult = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val uid = UUID.fromString(userId)
+        val scoop = Scoops.selectAll().where { Scoops.id eq sid }.firstOrNull()
+            ?: return@dbQuery LikeResult.NotFound
+
+        if (scoop[Scoops.status] != ScoopStatus.APPROVED.name) {
+            return@dbQuery LikeResult.NotFound
+        }
+
+        ScoopLikes.deleteWhere {
+            (ScoopLikes.scoopId eq sid) and (ScoopLikes.userId eq uid)
+        }
+
+        val totalLikes = ScoopLikes.selectAll().where { ScoopLikes.scoopId eq sid }.count()
+        LikeResult.Success(liked = false, likeCount = totalLikes)
+    }
+
     // ─── Submitters ───────────────────────────────────────────────────────────
 
     suspend fun getSubmitters(scoopId: String): List<ScoopSubmitterResponse> = dbQuery {
@@ -273,9 +349,42 @@ class ScoopService {
             }
     }
 
-    // ─── Mapping helper ───────────────────────────────────────────────────────
+    // ─── Mapping helpers ──────────────────────────────────────────────────────
 
-    private fun ResultRow.toScoopResponse(): ScoopResponse {
+    private fun mapScoopRows(
+        rows: List<ResultRow>,
+        currentUserId: UUID?
+    ): List<ScoopResponse> {
+        if (rows.isEmpty()) return emptyList()
+        val scoopIds = rows.map { it[Scoops.id] }
+
+        val likeCounts: Map<UUID, Long> = ScoopLikes
+            .select(ScoopLikes.scoopId, ScoopLikes.scoopId.count())
+            .where { ScoopLikes.scoopId inList scoopIds }
+            .groupBy(ScoopLikes.scoopId)
+            .associate { it[ScoopLikes.scoopId] to it[ScoopLikes.scoopId.count()] }
+
+        val userLikedScoops: Set<UUID> = if (currentUserId != null) {
+            ScoopLikes
+                .select(ScoopLikes.scoopId)
+                .where { (ScoopLikes.scoopId inList scoopIds) and (ScoopLikes.userId eq currentUserId) }
+                .map { it[ScoopLikes.scoopId] }
+                .toSet()
+        } else emptySet()
+
+        return rows.map { row ->
+            val sid = row[Scoops.id]
+            row.toScoopResponse(
+                likeCount = likeCounts[sid] ?: 0L,
+                hasLiked = userLikedScoops.contains(sid)
+            )
+        }
+    }
+
+    private fun ResultRow.toScoopResponse(
+        likeCount: Long = 0,
+        hasLiked: Boolean = false
+    ): ScoopResponse {
         val sid = this[Scoops.id]
         val webLink = if (this[Scoops.type] == ScoopType.WEB_LINK.name) {
             ScoopWebLinks.selectAll().where { ScoopWebLinks.scoopId eq sid }.firstOrNull()?.let {
@@ -300,7 +409,9 @@ class ScoopService {
             reviewedAt    = this[Scoops.reviewedAt]?.toString(),
             reviewerNotes = this[Scoops.reviewerNotes],
             createdAt     = this[Scoops.createdAt].toString(),
-            updatedAt     = this[Scoops.updatedAt].toString()
+            updatedAt     = this[Scoops.updatedAt].toString(),
+            likeCount     = likeCount,
+            hasLiked      = hasLiked
         )
     }
 
@@ -318,5 +429,10 @@ class ScoopService {
         object NotFound : ModResult()
         data class WrongState(val message: String) : ModResult()
         data class Forbidden(val message: String) : ModResult()
+    }
+
+    sealed class LikeResult {
+        data class Success(val liked: Boolean, val likeCount: Long) : LikeResult()
+        object NotFound : LikeResult()
     }
 }

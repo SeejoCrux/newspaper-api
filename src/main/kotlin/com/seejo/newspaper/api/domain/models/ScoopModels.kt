@@ -51,7 +51,15 @@ data class ScoopResponse(
     val reviewedAt: String?,
     val reviewerNotes: String?,
     val createdAt: String,
-    val updatedAt: String
+    val updatedAt: String,
+    val likeCount: Long = 0,
+    val hasLiked: Boolean = false
+)
+
+@Serializable
+data class LikeResponse(
+    val liked: Boolean,
+    val likeCount: Long
 )
 
 @Serializable
