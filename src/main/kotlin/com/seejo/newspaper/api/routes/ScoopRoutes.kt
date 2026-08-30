@@ -1,0 +1,143 @@
+package com.seejo.newspaper.api.routes
+
+import com.seejo.newspaper.api.domain.models.ReviewDecisionRequest
+import com.seejo.newspaper.api.domain.models.RoleName
+import com.seejo.newspaper.api.domain.models.SubmitScoopRequest
+import com.seejo.newspaper.api.services.ScoopService
+import com.seejo.newspaper.api.services.ScoopService.ModResult
+import com.seejo.newspaper.api.services.ScoopService.ScoopResult
+import io.ktor.http.*
+import io.ktor.http.content.*
+import io.ktor.server.application.*
+import io.ktor.server.auth.*
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+
+fun Route.scoopRoutes(scoopService: ScoopService) {
+
+    authenticate("jwt-auth") {
+        route("/scoops") {
+
+            /**
+             * POST /scoops
+             * Submit a WEB_LINK or REACTION Scoop (Reader+).
+             */
+            post {
+                val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
+                val request = call.receive<SubmitScoopRequest>()
+                when (val result = scoopService.submitScoop(request, principal.userId)) {
+                    is ScoopResult.Created   -> call.respond(HttpStatusCode.Created, mapOf("scoopId" to result.scoopId))
+                    is ScoopResult.Duplicate -> call.respond(HttpStatusCode.Conflict, mapOf(
+                        "error"           to "DUPLICATE_URL",
+                        "message"         to "This URL has already been submitted",
+                        "existingScoopId" to result.existingScoopId
+                    ))
+                    is ScoopResult.InvalidType -> call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid type '${result.type}'"))
+                    is ScoopResult.Error       -> call.respond(HttpStatusCode.BadRequest, mapOf("error" to result.message))
+                }
+            }
+
+            /**
+             * POST /scoops/image  (multipart/form-data)
+             * Form fields: description (text), file (binary image part)
+             */
+            post("/image") {
+                val principal = requireRole(RoleName.READER, RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
+                val multipart = call.receiveMultipart()
+                var description = ""
+                var credit: String? = null
+                var fileName = "upload.bin"
+                var fileBytes: ByteArray? = null
+
+                multipart.forEachPart { part ->
+                    when (part) {
+                        is PartData.FormItem -> when (part.name) {
+                            "description" -> description = part.value
+                            "credit"      -> credit = part.value.takeIf { it.isNotBlank() }
+                        }
+                        is PartData.FileItem -> if (part.name == "file") {
+                            fileName  = part.originalFileName ?: "upload.bin"
+                            fileBytes = part.streamProvider().readBytes()
+                        }
+                        else -> Unit
+                    }
+                    part.dispose()
+                }
+
+                val bytes = fileBytes
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'file' field"))
+
+                when (val result = scoopService.submitImageScoop(description, credit, principal.userId, fileName, bytes)) {
+                    is ScoopResult.Created -> call.respond(HttpStatusCode.Created, mapOf("scoopId" to result.scoopId))
+                    else -> call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Upload failed"))
+                }
+            }
+
+            /**
+             * GET /scoops?status=PENDING&type=WEB_LINK&page=0&pageSize=20  (Reviewer+)
+             */
+            get {
+                requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@get
+                val status   = call.request.queryParameters["status"]
+                val type     = call.request.queryParameters["type"]
+                val page     = call.request.queryParameters["page"]?.toIntOrNull() ?: 0
+                val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+                call.respond(HttpStatusCode.OK, scoopService.listScoops(status, type, page, pageSize))
+            }
+
+            route("/{id}") {
+
+                /** GET /scoops/{id} (Reviewer+) */
+                get {
+                    requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@get
+                    val scoop = scoopService.getScoopById(call.parameters["id"]!!)
+                        ?: return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
+                    call.respond(HttpStatusCode.OK, scoop)
+                }
+
+                /** POST /scoops/{id}/claim — PENDING → IN_REVIEW (Reviewer+) */
+                post("/claim") {
+                    val principal = requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
+                    when (val r = scoopService.claimScoop(call.parameters["id"]!!, principal.userId)) {
+                        is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "IN_REVIEW"))
+                        is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
+                        is ModResult.WrongState -> call.respond(HttpStatusCode.Conflict, mapOf("error" to r.message))
+                        is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
+                    }
+                }
+
+                /** POST /scoops/{id}/approve — IN_REVIEW → APPROVED (Reviewer+) */
+                post("/approve") {
+                    val principal = requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
+                    val body = runCatching { call.receive<ReviewDecisionRequest>() }.getOrDefault(ReviewDecisionRequest())
+                    when (val r = scoopService.approveScoop(call.parameters["id"]!!, principal.userId, body.notes)) {
+                        is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "APPROVED"))
+                        is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
+                        is ModResult.WrongState -> call.respond(HttpStatusCode.Conflict, mapOf("error" to r.message))
+                        is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
+                    }
+                }
+
+                /** POST /scoops/{id}/reject — IN_REVIEW → REJECTED (Reviewer+) */
+                post("/reject") {
+                    val principal = requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@post
+                    val body = runCatching { call.receive<ReviewDecisionRequest>() }.getOrDefault(ReviewDecisionRequest())
+                    when (val r = scoopService.rejectScoop(call.parameters["id"]!!, principal.userId, body.notes)) {
+                        is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf("status" to "REJECTED"))
+                        is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf("error" to "Scoop not found"))
+                        is ModResult.WrongState -> call.respond(HttpStatusCode.Conflict, mapOf("error" to r.message))
+                        is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf("error" to r.message))
+                    }
+                }
+
+                /** GET /scoops/{id}/submitters — list users who submitted this URL (Reviewer+) */
+                get("/submitters") {
+                    requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@get
+                    val submitters = scoopService.getSubmitters(call.parameters["id"]!!)
+                    call.respond(HttpStatusCode.OK, submitters)
+                }
+            }
+        }
+    }
+}
