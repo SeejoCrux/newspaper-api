@@ -163,6 +163,31 @@ class ScoopService {
         Scoops.selectAll().where { Scoops.id eq UUID.fromString(scoopId) }.firstOrNull()?.toScoopResponse()
     }
 
+    /**
+     * REVIEWER queue: all PENDING scoops, oldest first (fair FIFO processing order).
+     * Excludes IN_REVIEW scoops claimed by others so reviewers don't pile on the same item.
+     */
+    suspend fun listPendingQueue(page: Int = 0, pageSize: Int = 20): ScoopListResponse = dbQuery {
+        val query = Scoops.selectAll().where { Scoops.status eq ScoopStatus.PENDING.name }
+            .orderBy(Scoops.createdAt, SortOrder.ASC)
+        val total = query.count().toInt()
+        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).map { it.toScoopResponse() }
+        ScoopListResponse(scoops = rows, total = total)
+    }
+
+    /**
+     * READER feed: APPROVED scoops only, newest first.
+     * Postgres will use the partial index idx_scoops_approved_created_desc from V10.
+     */
+    suspend fun listApprovedFeed(type: String? = null, page: Int = 0, pageSize: Int = 20): ScoopListResponse = dbQuery {
+        val query = Scoops.selectAll().where { Scoops.status eq ScoopStatus.APPROVED.name }.apply {
+            type?.let { andWhere { Scoops.type eq it.uppercase() } }
+        }.orderBy(Scoops.createdAt, SortOrder.DESC)
+        val total = query.count().toInt()
+        val rows  = query.limit(pageSize).offset((page * pageSize).toLong()).map { it.toScoopResponse() }
+        ScoopListResponse(scoops = rows, total = total)
+    }
+
     // ─── Moderation ───────────────────────────────────────────────────────────
 
     suspend fun claimScoop(scoopId: String, reviewerId: String): ModResult = dbQuery {
@@ -202,6 +227,34 @@ class ScoopService {
             it[updatedAt]         = now
         }
         return ModResult.Ok
+    }
+
+    /**
+     * ADMIN+REVIEWER override: directly sets the status of any already-decided scoop
+     * (APPROVED or REJECTED) without going through the claim flow.
+     * Also works on PENDING/IN_REVIEW if needed (e.g. emergency rejection).
+     */
+    suspend fun overrideScoop(
+        scoopId: String,
+        adminReviewerId: String,
+        newStatus: ScoopStatus,
+        notes: String?
+    ): ModResult = dbQuery {
+        val sid = UUID.fromString(scoopId)
+        val row = Scoops.selectAll().where { Scoops.id eq sid }.firstOrNull()
+            ?: return@dbQuery ModResult.NotFound
+        // Prevent no-op overrides (same status)
+        if (row[Scoops.status] == newStatus.name)
+            return@dbQuery ModResult.WrongState("Scoop is already ${newStatus.name}")
+        val now = OffsetDateTime.now()
+        Scoops.update({ Scoops.id eq sid }) {
+            it[status]            = newStatus.name
+            it[Scoops.reviewerId] = UUID.fromString(adminReviewerId)
+            it[reviewerNotes]     = notes
+            it[reviewedAt]        = now
+            it[updatedAt]         = now
+        }
+        ModResult.Ok
     }
 
     // ─── Submitters ───────────────────────────────────────────────────────────

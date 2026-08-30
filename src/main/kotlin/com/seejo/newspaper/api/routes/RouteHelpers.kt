@@ -21,3 +21,21 @@ suspend fun RoutingContext.requireRole(vararg roles: RoleName): AuthPrincipal? {
     }
     return principal
 }
+
+/**
+ * Checks that the authenticated principal holds ALL of [roles].
+ * Used for privileged actions that require multiple roles simultaneously
+ * (e.g. a user must be both REVIEWER and ADMIN to re-moderate a decided scoop).
+ */
+suspend fun RoutingContext.requireAllRoles(vararg roles: RoleName): AuthPrincipal? {
+    val principal = call.principal<AuthPrincipal>()
+        ?: run { call.respond(HttpStatusCode.Unauthorized); return null }
+    if (roles.any { !principal.hasRole(it) }) {
+        call.respond(
+            HttpStatusCode.Forbidden,
+            mapOf("error" to "Requires all of: ${roles.joinToString { it.name }}")
+        )
+        return null
+    }
+    return principal
+}

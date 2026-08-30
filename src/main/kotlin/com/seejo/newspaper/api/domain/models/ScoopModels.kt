@@ -23,6 +23,13 @@ data class ReviewDecisionRequest(
     val notes: String? = null
 )
 
+@Serializable
+data class OverrideScoopRequest(
+    /** Target status — must be APPROVED or REJECTED */
+    val status: String,
+    val notes: String? = null
+)
+
 // ─── Responses ───────────────────────────────────────────────────────────────
 
 @Serializable

@@ -7,6 +7,8 @@ import com.seejo.newspaper.api.plugins.configureSerialization
 import com.seejo.newspaper.api.plugins.configureStatusPages
 import com.seejo.newspaper.api.routes.authRoutes
 import com.seejo.newspaper.api.routes.feedRoutes
+import com.seejo.newspaper.api.routes.queueRoutes
+import com.seejo.newspaper.api.routes.readerFeedRoutes
 import com.seejo.newspaper.api.routes.scoopRoutes
 import com.seejo.newspaper.api.routes.userRoutes
 import com.seejo.newspaper.api.services.*
@@ -58,6 +60,8 @@ fun main() {
             userRoutes(userService)
             feedRoutes(feedService)
             scoopRoutes(scoopService)
+            queueRoutes(scoopService)
+            readerFeedRoutes(scoopService)
         }
 
         environment.monitor.subscribe(ServerReady) {

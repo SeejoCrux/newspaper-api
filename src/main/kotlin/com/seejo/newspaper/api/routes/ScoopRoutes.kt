@@ -1,7 +1,9 @@
 package com.seejo.newspaper.api.routes
 
+import com.seejo.newspaper.api.domain.models.OverrideScoopRequest
 import com.seejo.newspaper.api.domain.models.ReviewDecisionRequest
 import com.seejo.newspaper.api.domain.models.RoleName
+import com.seejo.newspaper.api.domain.models.ScoopStatus
 import com.seejo.newspaper.api.domain.models.SubmitScoopRequest
 import com.seejo.newspaper.api.services.ScoopService
 import com.seejo.newspaper.api.services.ScoopService.ModResult
@@ -133,9 +135,32 @@ fun Route.scoopRoutes(scoopService: ScoopService) {
 
                 /** GET /scoops/{id}/submitters — list users who submitted this URL (Reviewer+) */
                 get("/submitters") {
-                    requireRole(RoleName.REVIEWER, RoleName.SUPER_ADMIN) ?: return@get
+                    requireRole(RoleName.REVIEWER, RoleName.ADMIN, RoleName.SUPER_ADMIN) ?: return@get
                     val submitters = scoopService.getSubmitters(call.parameters["id"]!!)
                     call.respond(HttpStatusCode.OK, submitters)
+                }
+
+                /**
+                 * POST /scoops/{id}/override
+                 * Directly overrides the status of any scoop (including already-decided ones).
+                 * Requires the caller to hold BOTH REVIEWER and ADMIN roles.
+                 * Body: { "status": "APPROVED" | "REJECTED", "notes": "..." }
+                 */
+                post("/override") {
+                    val principal = requireAllRoles(RoleName.REVIEWER, RoleName.ADMIN) ?: return@post
+                    val body = call.receive<OverrideScoopRequest>()
+                    val newStatus = runCatching { ScoopStatus.valueOf(body.status.uppercase()) }.getOrElse {
+                        return@post call.respond(
+                            HttpStatusCode.BadRequest,
+                            mapOf("error" to "Invalid status '${body.status}'. Must be APPROVED or REJECTED.")
+                        )
+                    }
+                    when (val r = scoopService.overrideScoop(call.parameters["id"]!!, principal.userId, newStatus, body.notes)) {
+                        is ModResult.Ok         -> call.respond(HttpStatusCode.OK, mapOf<String, String>("status" to newStatus.name))
+                        is ModResult.NotFound   -> call.respond(HttpStatusCode.NotFound, mapOf<String, String>("error" to "Scoop not found"))
+                        is ModResult.WrongState -> call.respond(HttpStatusCode.Conflict, mapOf<String, String>("error" to r.message))
+                        is ModResult.Forbidden  -> call.respond(HttpStatusCode.Forbidden, mapOf<String, String>("error" to r.message))
+                    }
                 }
             }
         }
