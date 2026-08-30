@@ -240,6 +240,20 @@
         </dependency>
 
         <!-- ═══════════════════════════════════════════ -->
+        <!-- PDF & Compression                            -->
+        <!-- ═══════════════════════════════════════════ -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>3.0.4</version>
+        </dependency>
+        <dependency>
+            <groupId>com.github.luben</groupId>
+            <artifactId>zstd-jni</artifactId>
+            <version>1.5.7-1</version>
+        </dependency>
+
+        <!-- ═══════════════════════════════════════════ -->
         <!-- Test                                         -->
         <!-- ═══════════════════════════════════════════ -->
         <dependency>

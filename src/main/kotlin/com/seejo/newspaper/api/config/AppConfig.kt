@@ -34,8 +34,9 @@ object AppConfig {
     val jwtAudience: String get() = optional("JWT_AUDIENCE", "newspaper-api-users")
     val jwtExpiryHours: Long get() = optional("JWT_EXPIRY_HOURS", "72").toLong()
 
-    // ─── Super Admin ──────────────────────────────────────────────────────────
+    // ─── Super Admin & Publishing ──────────────────────────────────────────
     val superAdminEmail: String get() = required("SUPER_ADMIN_EMAIL")
+    val randomPageTitle: String get() = optional("RANDOM_PAGE_TITLE", "Editor's Serendipity")
 
     // ─── File Storage ─────────────────────────────────────────────────────────
     val pathStorage: String get() = required("PATH_STORAGE")

@@ -5,13 +5,7 @@ import com.seejo.newspaper.api.db.DatabaseFactory
 import com.seejo.newspaper.api.plugins.configureSecurity
 import com.seejo.newspaper.api.plugins.configureSerialization
 import com.seejo.newspaper.api.plugins.configureStatusPages
-import com.seejo.newspaper.api.routes.authRoutes
-import com.seejo.newspaper.api.routes.feedRoutes
-import com.seejo.newspaper.api.routes.queueRoutes
-import com.seejo.newspaper.api.routes.readerFeedRoutes
-import com.seejo.newspaper.api.routes.scoopRoutes
-import com.seejo.newspaper.api.routes.tagRoutes
-import com.seejo.newspaper.api.routes.userRoutes
+import com.seejo.newspaper.api.routes.*
 import com.seejo.newspaper.api.services.*
 import com.seejo.newspaper.api.util.FileStorage
 import io.ktor.client.*
@@ -42,12 +36,16 @@ fun main() {
         }
     }
 
-    val authService    = AuthService(httpClient)
-    val userService    = UserService()
-    val feedService    = FeedService()
-    val tagService     = TagService()
-    val scoopService   = ScoopService(tagService)
-    val pollingService = FeedPollingService(feedService, scoopService)
+    val authService            = AuthService(httpClient)
+    val userService            = UserService()
+    val feedService            = FeedService()
+    val tagService             = TagService()
+    val scoopService           = ScoopService(tagService)
+    val pollingService         = FeedPollingService(feedService, scoopService)
+    val webScreenshotService   = WebScreenshotService(httpClient)
+    val glacialArchiveService  = GlacialArchiveService()
+    val printService           = PrintService(webScreenshotService)
+    val newspaperService       = NewspaperService(printService, glacialArchiveService)
 
     val supervisorJob  = SupervisorJob()
     val pollingScope   = CoroutineScope(supervisorJob)
@@ -65,6 +63,9 @@ fun main() {
             scoopRoutes(scoopService)
             queueRoutes(scoopService)
             readerFeedRoutes(scoopService)
+            printRoutes(printService, newspaperService)
+            newspaperRoutes(newspaperService)
+            glacialRoutes(glacialArchiveService)
         }
 
         environment.monitor.subscribe(ServerReady) {
